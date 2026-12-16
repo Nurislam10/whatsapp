@@ -1,0 +1,14 @@
+whatsapp-bridge/store/
+**/store/
+*.db
+*.db-*
+.venv/
+__pycache__/
+*.bak*
+.env
+.env.*
+*.env
+*.log
+whatsapp-bridge/bridge
+whatsapp-bridge/whatsapp-bridge
+whatsapp-bridge/whatsapp-bridge.old
