@@ -1125,8 +1125,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
-	if err == nil && existingName != "" {
-		// Chat exists with a name, use that
+	if err == nil && existingName != "" && !isDigits(existingName) {
+		// Chat exists with a real name (not a bare number), use that
 		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
 		return existingName
 	}
@@ -1185,10 +1185,32 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
+		// Contact info. Direct chats can be keyed by a hidden LID: map it to
+		// the phone number and look up both, so the chat gets a real name.
+		ctx := context.Background()
+		candidates := []types.JID{jid}
+		if jid.Server == types.HiddenUserServer {
+			if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+				candidates = append([]types.JID{pn}, candidates...)
+			}
+		}
+		for _, c := range candidates {
+			contact, err := client.Store.Contacts.GetContact(ctx, c)
+			if err != nil || !contact.Found {
+				continue
+			}
+			for _, n := range []string{contact.FullName, contact.FirstName, contact.PushName, contact.BusinessName} {
+				if strings.TrimSpace(n) != "" {
+					name = n
+					break
+				}
+			}
+			if name != "" {
+				break
+			}
+		}
+		if name != "" {
+			// found
 		} else if sender != "" {
 			// Fallback to sender
 			name = sender
@@ -1201,6 +1223,18 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	}
 
 	return name
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Handle history sync events

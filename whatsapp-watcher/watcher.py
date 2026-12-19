@@ -208,6 +208,14 @@ def classify(cfg, jid, name, last_msg_ms):
     return "DIRECT" if cfg["include_direct_chats"] else None
 
 
+def display_chat_name(jid, name, names_cache):
+    """Direct chats keyed by a hidden LID are often stored with no name or a
+    bare number: resolve them through the contact book like senders."""
+    if not jid.endswith("@g.us") and (not name or name.isdigit() or name == jid):
+        return names_cache.resolve(jid)
+    return name or jid
+
+
 def parse_ts(value):
     """messages.timestamp as written by go-sqlite3 -> unix ms."""
     if value is None:
@@ -288,7 +296,7 @@ def fetch_new(cfg, state, names_cache):
         if r["received_at"] - ts > max_age:
             continue  # old history delivered by a sync, not news
         out.append({
-            "key": key, "id": r["id"], "chat_jid": r["chat_jid"], "chat_name": name or r["chat_jid"],
+            "key": key, "id": r["id"], "chat_jid": r["chat_jid"], "chat_name": display_chat_name(r["chat_jid"], name, names_cache),
             "category": cat, "sender": "Нұрислам (өзі)" if r["is_from_me"] else names_cache.resolve(r["sender"]),
             "from_me": bool(r["is_from_me"]), "content": r["content"] or "", "media_type": r["media_type"] or "",
             "filename": r["filename"] or "", "ts": ts, "received_at": r["received_at"],

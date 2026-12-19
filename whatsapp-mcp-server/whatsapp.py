@@ -107,8 +107,57 @@ def resolve_name(jid):
     _name_cache[jid] = out
     return out
 
+def _jids_matching_name(query):
+    """Chat JIDs (phone and LID forms) whose saved contact name or number
+    matches the query. LID chats are often stored without a name, so a name
+    search on the chats table alone misses them."""
+    if not query:
+        return []
+    out = set()
+    q = '%' + query.lower() + '%'
+    digits = ''.join(ch for ch in query if ch.isdigit())
+    try:
+        w = _sq3.connect('file:' + _STORE + 'whatsapp.db?mode=ro', uri=True, timeout=5)
+        try:
+            rows = w.execute(
+                "SELECT DISTINCT their_jid FROM whatsmeow_contacts WHERE "
+                "LOWER(COALESCE(full_name,'')) LIKE ? OR LOWER(COALESCE(first_name,'')) LIKE ? "
+                "OR LOWER(COALESCE(push_name,'')) LIKE ? OR LOWER(COALESCE(business_name,'')) LIKE ?",
+                (q, q, q, q)).fetchall()
+            jids = {r[0] for r in rows if r[0]}
+            if len(digits) >= 5:
+                for (lid, pn) in w.execute('SELECT lid, pn FROM whatsmeow_lid_map WHERE pn LIKE ?', ('%' + digits + '%',)).fetchall():
+                    jids.add(lid if '@' in lid else lid + '@lid')
+                for (j,) in w.execute('SELECT DISTINCT their_jid FROM whatsmeow_contacts WHERE their_jid LIKE ?', ('%' + digits + '%',)).fetchall():
+                    jids.add(j)
+            for j in list(jids):
+                out.add(j)
+                user = j.split('@')[0]
+                if j.endswith('@s.whatsapp.net'):
+                    for (lid,) in w.execute('SELECT lid FROM whatsmeow_lid_map WHERE pn IN (?, ?)', (user, j)).fetchall():
+                        out.add(lid if '@' in lid else lid + '@lid')
+                elif j.endswith('@lid'):
+                    for (pn,) in w.execute('SELECT pn FROM whatsmeow_lid_map WHERE lid IN (?, ?)', (user, j)).fetchall():
+                        out.add(pn if '@' in pn else pn + '@s.whatsapp.net')
+        finally:
+            w.close()
+    except Exception as e:
+        print('name search error: %s' % e, file=_sys.stderr)
+    return sorted(out)
+
 def get_sender_name(sender_jid: str) -> str:
     return resolve_name(sender_jid)
+
+def _phone_of(jid):
+    """Phone number for a chat JID; LID chats are mapped through the LID map."""
+    user = jid.split('@')[0]
+    if jid.endswith('@lid'):
+        out = resolve_name(jid)
+        if '(+' in out:
+            return out.rsplit('(+', 1)[1].rstrip(')')
+        if out.startswith('+'):
+            return out[1:]
+    return user
 
 def _fix_chat_name(jid, name):
     if jid and jid.endswith('@g.us'):
@@ -376,8 +425,12 @@ def list_chats(
         params = []
         
         if query:
-            where_clauses.append("(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
-            params.extend([f"%{query}%", f"%{query}%"])
+            extra = _jids_matching_name(query)
+            clause = "(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?"
+            if extra:
+                clause += " OR chats.jid IN (%s)" % ",".join("?" * len(extra))
+            where_clauses.append(clause + ")")
+            params.extend([f"%{query}%", f"%{query}%"] + extra)
             
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
@@ -425,29 +478,32 @@ def search_contacts(query: str) -> List[Contact]:
         # Split query into characters to support partial matching
         search_pattern = '%' +query + '%'
         
+        extra = _jids_matching_name(query)
+        in_extra = (" OR jid IN (%s)" % ",".join("?" * len(extra))) if extra else ""
         cursor.execute("""
-            SELECT DISTINCT 
+            SELECT DISTINCT
                 jid,
                 name
             FROM chats
-            WHERE 
-                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+            WHERE
+                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?)""" + in_extra + """)
                 AND jid NOT LIKE '%@g.us'
             ORDER BY name, jid
             LIMIT 50
-        """, (search_pattern, search_pattern))
-        
+        """, (search_pattern, search_pattern, *extra))
+
         contacts = cursor.fetchall()
-        
+        seen = set()
         result = []
-        for contact_data in contacts:
-            contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
-                name=contact_data[1],
-                jid=contact_data[0]
-            )
-            result.append(contact)
-            
+        for jid, name in contacts:
+            seen.add(jid)
+            resolved = _fix_chat_name(jid, name)
+            result.append(Contact(phone_number=_phone_of(jid), name=resolved, jid=jid))
+        # Saved contacts that match but have no chat row yet
+        phones_seen = {c.phone_number for c in result}
+        for jid in extra:
+            if jid not in seen and jid.endswith('@s.whatsapp.net') and _phone_of(jid) not in phones_seen and len(result) < 50:
+                result.append(Contact(phone_number=_phone_of(jid), name=resolve_name(jid), jid=jid))
         return result
         
     except sqlite3.Error as e:
