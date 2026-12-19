@@ -1,0 +1,14 @@
+[Unit]
+Description=WhatsApp watcher (fires Claude analysis on new important messages)
+After=network-online.target wa-bridge.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/whatsapp-mcp-app/whatsapp-watcher
+ExecStart=/usr/bin/python3 -I /home/ubuntu/whatsapp-mcp-app/whatsapp-watcher/watcher.py --config /home/ubuntu/whatsapp-mcp-app/whatsapp-watcher/config.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

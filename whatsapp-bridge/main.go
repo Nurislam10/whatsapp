@@ -54,7 +54,10 @@ func NewMessageStore() (*MessageStore, error) {
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	// WAL + busy_timeout: the MCP server and the watcher read this file while
+	// the bridge writes. Without them a concurrent read can make a write fail
+	// with "database is locked", and that message would be lost.
+	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=10000")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -90,7 +93,69 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
+	// received_at: when the bridge first saved the message (unix ms). The
+	// watcher uses it as its cursor and to measure delay. Old rows keep NULL.
+	if !columnExists(db, "messages", "received_at") {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN received_at INTEGER`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to add received_at: %v", err)
+		}
+	}
+	if _, err := db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_messages_received_at ON messages(received_at);
+		CREATE TABLE IF NOT EXISTS bridge_status (
+			key TEXT PRIMARY KEY,
+			value TEXT,
+			updated_at INTEGER
+		);
+	`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create status table: %v", err)
+	}
+
 	return &MessageStore{db: db}, nil
+}
+
+func columnExists(db *sql.DB, table, column string) bool {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == column {
+			return true
+		}
+	}
+	return false
+}
+
+// SetStatus records the bridge's health (state, heartbeat, counters) in
+// bridge_status, so the watcher can alert when the session breaks.
+func (store *MessageStore) SetStatus(key, value string) {
+	_, err := store.db.Exec(
+		`INSERT INTO bridge_status (key, value, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, time.Now().UnixMilli(),
+	)
+	if err != nil {
+		fmt.Printf("failed to write bridge_status %s: %v\n", key, err)
+	}
+}
+
+// IncStatus adds one to a counter in bridge_status.
+func (store *MessageStore) IncStatus(key string) {
+	_, err := store.db.Exec(
+		`INSERT INTO bridge_status (key, value, updated_at) VALUES (?, '1', ?)
+		 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = excluded.updated_at`,
+		key, time.Now().UnixMilli(),
+	)
+	if err != nil {
+		fmt.Printf("failed to increment bridge_status %s: %v\n", key, err)
+	}
 }
 
 // Close the database connection
@@ -115,12 +180,37 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
-	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	)
+	// Upsert that keeps the first received_at: a history sync that re-delivers
+	// a message must not make it look new to the watcher.
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		_, err = store.db.Exec(
+			`INSERT INTO messages
+			(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, received_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id, chat_jid) DO UPDATE SET
+				sender = excluded.sender,
+				content = excluded.content,
+				timestamp = excluded.timestamp,
+				is_from_me = excluded.is_from_me,
+				media_type = excluded.media_type,
+				filename = excluded.filename,
+				url = excluded.url,
+				media_key = excluded.media_key,
+				file_sha256 = excluded.file_sha256,
+				file_enc_sha256 = excluded.file_enc_sha256,
+				file_length = excluded.file_length,
+				received_at = COALESCE(messages.received_at, excluded.received_at)`,
+			id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, time.Now().UnixMilli(),
+		)
+		if err == nil {
+			return nil
+		}
+		// Retry transient lock errors instead of dropping the message.
+		time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+	}
+	store.IncStatus("store_failures")
+	store.SetStatus("last_store_error", err.Error())
 	return err
 }
 
@@ -752,6 +842,23 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
+	// Health: connection state and counters, for monitoring.
+	http.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		out := map[string]interface{}{"connected": client.IsConnected()}
+		rows, err := messageStore.db.Query("SELECT key, value FROM bridge_status")
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var k, v string
+				if rows.Scan(&k, &v) == nil {
+					out[k] = v
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
@@ -875,11 +982,69 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			messageStore.SetStatus("state", "connected")
+			messageStore.SetStatus("last_connected_at", time.Now().UTC().Format(time.RFC3339))
+
+		case *events.Disconnected:
+			// whatsmeow reconnects by itself (EnableAutoReconnect); the
+			// watcher alerts only if this lasts.
+			logger.Warnf("Disconnected from WhatsApp, auto-reconnect is on")
+			messageStore.SetStatus("state", "disconnected")
+			messageStore.IncStatus("disconnects")
+
+		case *events.KeepAliveTimeout:
+			logger.Warnf("Keepalive timeout (errors: %d)", v.ErrorCount)
+			messageStore.SetStatus("state", "keepalive_timeout")
+
+		case *events.KeepAliveRestored:
+			logger.Infof("Keepalive restored")
+			messageStore.SetStatus("state", "connected")
+
+		case *events.StreamReplaced:
+			// Another client opened this same session; we will not get messages.
+			logger.Warnf("Stream replaced by another client")
+			messageStore.SetStatus("state", "stream_replaced")
+
+		case *events.TemporaryBan:
+			logger.Errorf("Temporary ban: %s", v.String())
+			messageStore.SetStatus("state", "temporary_ban")
+			messageStore.SetStatus("ban_info", v.String())
+
+		case *events.ConnectFailure:
+			logger.Errorf("Connect failure: %v %s", v.Reason, v.Message)
+			messageStore.SetStatus("state", "connect_failure")
+			messageStore.SetStatus("connect_failure", fmt.Sprintf("%v %s", v.Reason, v.Message))
+
+		case *events.ClientOutdated:
+			logger.Errorf("Client outdated: whatsmeow must be updated")
+			messageStore.SetStatus("state", "client_outdated")
+
+		case *events.UndecryptableMessage:
+			// A message arrived but could not be decrypted: it is lost to us.
+			logger.Warnf("Undecryptable message %s in %s", v.Info.ID, v.Info.Chat)
+			messageStore.IncStatus("undecryptable")
+			messageStore.SetStatus("last_undecryptable", fmt.Sprintf("%s %s %s", v.Info.Timestamp.UTC().Format(time.RFC3339), v.Info.Chat, v.Info.ID))
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			messageStore.SetStatus("state", "logged_out")
 		}
 	})
+	client.EnableAutoReconnect = true
+
+	// Heartbeat: lets the watcher see that the bridge process is alive and
+	// whether the socket is connected right now.
+	go func() {
+		for {
+			if client.IsConnected() {
+				messageStore.SetStatus("connected_now", "1")
+			} else {
+				messageStore.SetStatus("connected_now", "0")
+			}
+			messageStore.SetStatus("heartbeat", time.Now().UTC().Format(time.RFC3339))
+			time.Sleep(30 * time.Second)
+		}
+	}()
 
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
@@ -887,11 +1052,12 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
+		messageStore.SetStatus("state", "needs_qr")
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
-			return
+			os.Exit(1)
 		}
 
 		// Print QR code for pairing with phone
@@ -911,24 +1077,28 @@ func main() {
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
 			logger.Errorf("Timeout waiting for QR code scan")
-			return
+			os.Exit(1)
 		}
 	} else {
 		// Already logged in, just connect
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
-			return
+			os.Exit(1)
 		}
 		connected <- true
 	}
 
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
+	// Wait for the connection to come up (up to 30s). Exit non-zero on
+	// failure so systemd (Restart=always) starts us again.
+	for i := 0; i < 30 && !client.IsConnected(); i++ {
+		time.Sleep(1 * time.Second)
+	}
 
 	if !client.IsConnected() {
 		logger.Errorf("Failed to establish stable connection")
-		return
+		messageStore.SetStatus("state", "connect_failure")
+		os.Exit(1)
 	}
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")

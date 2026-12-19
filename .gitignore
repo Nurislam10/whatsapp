@@ -12,3 +12,9 @@ __pycache__/
 whatsapp-bridge/bridge
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/whatsapp-bridge.old
+
+# watcher runtime files
+whatsapp-watcher/config.json
+whatsapp-watcher/state.json
+whatsapp-watcher/state.json.tmp
+whatsapp-watcher/fires.log

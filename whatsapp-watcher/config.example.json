@@ -1,0 +1,17 @@
+{
+  "fire_url": "https://api.anthropic.com/v1/claude_code/routines/TRIGGER_ID/fire",
+  "token_file": "/home/ubuntu/.config/wa-watcher/token",
+  "batch_seconds": 60,
+  "min_seconds_between_fires": 150,
+  "max_fires_per_hour": 24,
+  "tz_offset_hours": 5,
+  "quiet_start_hour": 0,
+  "quiet_end_hour": 8,
+  "family_chats": ["отбасы"],
+  "spiritual_chats": ["Сапарластар"],
+  "work_group_name_contains": ["314"],
+  "work_group_active_days": 30,
+  "extra_work_chats": [],
+  "include_direct_chats": true,
+  "ignore_chats": []
+}
