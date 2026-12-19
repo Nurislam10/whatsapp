@@ -1,7 +1,8 @@
 import json
 from dataclasses import asdict
 from typing import List, Dict, Any, Optional
-from mcp.server.fastmcp import FastMCP
+import os
+from mcp.server.fastmcp import FastMCP, Image
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -223,30 +224,55 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
+# Media types that are returned inline (as the picture itself) by download_media.
+INLINE_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+# Larger files are not inlined; only their path is returned.
+MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
+
 @mcp.tool(structured_output=False)
-def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
-    """Download media from a WhatsApp message and get the local file path.
-    
+def download_media(message_id: str, chat_jid: str, include_image: bool = True) -> List[Any]:
+    """Download media from a WhatsApp message.
+
+    For an image (jpg, png, gif, webp up to 5 MB) the picture itself is returned
+    after a short JSON status, so the caller can look at it directly. For any
+    other file (or when include_image is False) only the status and the local
+    file path on the server are returned.
+
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-    
+        include_image: Return the picture itself for image files (default True)
+
     Returns:
-        A dictionary containing success status, a status message, and the file path if successful
+        A JSON status (success, message, file_path, size_bytes) and, for images, the image
     """
     file_path = whatsapp_download_media(message_id, chat_jid)
-    
-    if file_path:
-        return {
-            "success": True,
-            "message": "Media downloaded successfully",
-            "file_path": file_path
-        }
-    else:
-        return {
+
+    if not file_path:
+        return [json.dumps({
             "success": False,
             "message": "Failed to download media"
-        }
+        }, ensure_ascii=False)]
+
+    status: Dict[str, Any] = {
+        "success": True,
+        "message": "Media downloaded successfully",
+        "file_path": file_path,
+    }
+    try:
+        size = os.path.getsize(file_path)
+        status["size_bytes"] = size
+    except OSError:
+        size = None
+
+    ext = os.path.splitext(file_path)[1].lower()
+    if include_image and ext in INLINE_IMAGE_EXTENSIONS:
+        if size is not None and size <= MAX_INLINE_IMAGE_BYTES:
+            status["message"] = "Media downloaded successfully; the image follows"
+            return [json.dumps(status, ensure_ascii=False), Image(path=file_path)]
+        status["message"] = "Media downloaded successfully; image too large or unreadable to return inline"
+
+    return [json.dumps(status, ensure_ascii=False)]
 
 if __name__ == "__main__":
     # Initialize and run the server
