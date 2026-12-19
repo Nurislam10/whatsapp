@@ -1,0 +1,5 @@
+# HTTPS in front of the gateway (Caddy gets a certificate by itself).
+# Point a DNS name (for example wa.example.kz) at the VPS first.
+wa.example.kz {
+    reverse_proxy 127.0.0.1:8090
+}

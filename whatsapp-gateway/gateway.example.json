@@ -1,0 +1,13 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8090,
+  "public_base_url": "https://wa.example.kz",
+  "account_id": "314online",
+  "connection_id": "wa-main",
+  "keys_file": "/home/ubuntu/.config/wa-gateway/keys.json",
+  "allow_send": false,
+  "send_per_minute": 10,
+  "retry_seconds": 60,
+  "max_attempts": 60,
+  "timeout_seconds": 5
+}

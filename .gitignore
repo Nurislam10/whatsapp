@@ -18,3 +18,5 @@ whatsapp-watcher/config.json
 whatsapp-watcher/state.json
 whatsapp-watcher/state.json.tmp
 whatsapp-watcher/fires.log
+whatsapp-gateway/gateway.json
+whatsapp-gateway/gateway.db*

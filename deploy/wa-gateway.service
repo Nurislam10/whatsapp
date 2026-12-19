@@ -1,0 +1,14 @@
+[Unit]
+Description=WhatsApp gateway (webhooks + REST API for CRMs)
+After=network-online.target wa-bridge.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/whatsapp-mcp-app/whatsapp-gateway
+ExecStart=/usr/bin/python3 -I /home/ubuntu/whatsapp-mcp-app/whatsapp-gateway/gateway.py --config /home/ubuntu/whatsapp-mcp-app/whatsapp-gateway/gateway.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
