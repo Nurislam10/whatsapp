@@ -228,23 +228,44 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
 INLINE_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 # Larger files are not inlined; only their path is returned.
 MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
+# For PDFs the text layer is returned (receipts, invoices), limited in size.
+MAX_PDF_PAGES = 20
+MAX_PDF_TEXT_CHARS = 20000
+
+
+def _pdf_text(file_path: str) -> str:
+    """Return the text of a PDF (first MAX_PDF_PAGES pages), or raise."""
+    from pypdf import PdfReader  # imported here so the server starts even without pypdf
+
+    reader = PdfReader(file_path)
+    parts = []
+    for i, page in enumerate(reader.pages):
+        if i >= MAX_PDF_PAGES:
+            parts.append(f"[... {len(reader.pages) - MAX_PDF_PAGES} more pages not read]")
+            break
+        parts.append(page.extract_text() or "")
+    text = "\n\n".join(p.strip() for p in parts).strip()
+    if len(text) > MAX_PDF_TEXT_CHARS:
+        text = text[:MAX_PDF_TEXT_CHARS] + "\n[... text cut]"
+    return text
 
 @mcp.tool(structured_output=False)
 def download_media(message_id: str, chat_jid: str, include_image: bool = True) -> List[Any]:
     """Download media from a WhatsApp message.
 
     For an image (jpg, png, gif, webp up to 5 MB) the picture itself is returned
-    after a short JSON status, so the caller can look at it directly. For any
+    after a short JSON status, so the caller can look at it directly. For a PDF
+    its text is returned (first 20 pages, up to 20 000 characters). For any
     other file (or when include_image is False) only the status and the local
     file path on the server are returned.
 
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
-        include_image: Return the picture itself for image files (default True)
+        include_image: Return the picture (images) or the text (PDFs) (default True)
 
     Returns:
-        A JSON status (success, message, file_path, size_bytes) and, for images, the image
+        A JSON status (success, message, file_path, size_bytes) and, for images, the image; for PDFs, the text
     """
     file_path = whatsapp_download_media(message_id, chat_jid)
 
@@ -271,6 +292,20 @@ def download_media(message_id: str, chat_jid: str, include_image: bool = True) -
             status["message"] = "Media downloaded successfully; the image follows"
             return [json.dumps(status, ensure_ascii=False), Image(path=file_path)]
         status["message"] = "Media downloaded successfully; image too large or unreadable to return inline"
+
+    if include_image and ext == ".pdf":
+        try:
+            text = _pdf_text(file_path)
+            status["message"] = (
+                "Media downloaded successfully; the PDF text follows"
+                if text else "Media downloaded successfully; the PDF has no text layer (scanned image)"
+            )
+            if text:
+                return [json.dumps(status, ensure_ascii=False), "PDF text:\n" + text]
+        except ImportError:
+            status["message"] = "Media downloaded successfully; pypdf is not installed, so the PDF text could not be read"
+        except Exception as e:
+            status["message"] = f"Media downloaded successfully; the PDF text could not be read: {e}"
 
     return [json.dumps(status, ensure_ascii=False)]
 
