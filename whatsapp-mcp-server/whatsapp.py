@@ -7,6 +7,7 @@ import requests
 import json
 import audio
 import transcribe
+import documents
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
@@ -183,6 +184,12 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
             text = transcribe.get_cached(message.chat_jid, message.id)
             if text is not None:
                 content_prefix += f"(transcript: {text}) "
+        elif message.media_type == "document":
+            n = documents.cached_length(message.chat_jid, message.id)
+            if n:
+                content_prefix += f"(text read: {n} chars, use read_document) "
+            elif n == 0:
+                content_prefix += "(no text layer) "
     
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -868,3 +875,16 @@ def get_media_type(message_id: str, chat_jid: str) -> Optional[str]:
     if row is None:
         return None
     return row[0] or ""
+
+
+def get_media_filename(message_id: str, chat_jid: str) -> str:
+    """Return the stored file name of a media message ('' if none)."""
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT filename FROM messages WHERE id = ? AND chat_jid = ?",
+            (message_id, chat_jid),
+        ).fetchone()
+    finally:
+        conn.close()
+    return (row[0] or "") if row else ""

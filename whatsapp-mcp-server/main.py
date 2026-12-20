@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Optional
 import os
 from mcp.server.fastmcp import FastMCP, Image
 import transcribe
+import documents
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -17,7 +18,8 @@ from whatsapp import (
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media,
-    get_media_type as whatsapp_get_media_type
+    get_media_type as whatsapp_get_media_type,
+    get_media_filename as whatsapp_get_media_filename
 )
 
 # Initialize FastMCP server
@@ -304,6 +306,121 @@ def transcribe_audio(message_id: str, chat_jid: str) -> Dict[str, Any]:
     if not file_path:
         return {"success": False, "message": "Failed to download the audio"}
     return transcribe.transcribe_file(chat_jid, message_id, file_path)
+
+DEFAULT_DOC_CHARS = 20000
+MAX_DOC_CHARS = 60000
+
+@mcp.tool(structured_output=False)
+def read_document(message_id: str, chat_jid: str, offset: int = 0, max_chars: int = DEFAULT_DOC_CHARS) -> List[Any]:
+    """Read the text of a document sent on WhatsApp: PDF, Word (.docx),
+    Excel (.xlsx), PowerPoint (.pptx) or a text file (.txt, .csv, ...).
+
+    The file is processed on the server once, for free, and the text is saved;
+    later calls return the saved text. Long documents come in parts: pass the
+    returned next_offset as offset to read on. Pages, slides and sheets are
+    marked "--- page N ---", "--- slide N ---", "--- sheet: NAME ---".
+    A scanned PDF has no text layer: use view_pdf_pages to see its pages.
+
+    Args:
+        message_id: The ID of the document message (from list_messages)
+        chat_jid: The JID of the chat containing the message
+        offset: Character to start from (default 0)
+        max_chars: How many characters to return (default 20000, at most 60000)
+
+    Returns:
+        A JSON status (filename, kind, units, total_chars, offset, next_offset,
+        cached) followed by the text part
+    """
+    offset = max(0, int(offset or 0))
+    max_chars = max(1000, min(int(max_chars or DEFAULT_DOC_CHARS), MAX_DOC_CHARS))
+
+    record = documents.get_cached(chat_jid, message_id)
+    if record is not None:
+        record["cached"] = True
+    else:
+        media_type = whatsapp_get_media_type(message_id, chat_jid)
+        if media_type is None:
+            return [json.dumps({"success": False, "message": "Message not found in this chat"}, ensure_ascii=False)]
+        if media_type not in ("document", "text"):
+            hint = " (use download_media to see a picture)" if media_type == "image" else ""
+            if media_type == "audio":
+                hint = " (use transcribe_audio)"
+            return [json.dumps({"success": False,
+                                "message": f"Message is not a document (media type: {media_type or 'none'}){hint}"},
+                               ensure_ascii=False)]
+        file_path = whatsapp_download_media(message_id, chat_jid)
+        if not file_path:
+            return [json.dumps({"success": False, "message": "Failed to download the file"}, ensure_ascii=False)]
+        record = documents.read_file(chat_jid, message_id, file_path, whatsapp_get_media_filename(message_id, chat_jid))
+        if "error" in record:
+            return [json.dumps({"success": False, "message": record["error"]}, ensure_ascii=False)]
+
+    text = record.get("text") or ""
+    total = len(text)
+    part = text[offset:offset + max_chars]
+    end = offset + len(part)
+    status: Dict[str, Any] = {
+        "success": True,
+        "filename": record.get("filename"),
+        "kind": record.get("kind"),
+        "units": record.get("units"),
+        "total_chars": total,
+        "offset": offset,
+        "next_offset": end if end < total else None,
+        "cached": record.get("cached", False),
+    }
+    if record.get("status") == "no_text":
+        status["message"] = ("No text layer in this file (probably a scan or pictures only). "
+                             + ("Use view_pdf_pages to look at the pages." if record.get("kind") == "pdf" else ""))
+    elif offset >= total and total:
+        status["message"] = "offset is past the end of the text"
+    return [json.dumps(status, ensure_ascii=False), part]
+
+MAX_PDF_PAGE_IMAGES = 5
+
+@mcp.tool(structured_output=False)
+def view_pdf_pages(message_id: str, chat_jid: str, first_page: int = 1, count: int = 3) -> List[Any]:
+    """Show pages of a PDF sent on WhatsApp as pictures, for scanned PDFs or
+    pages with charts, tables or handwriting that read_document can't get.
+    Rendered on the server for free.
+
+    Args:
+        message_id: The ID of the PDF message (from list_messages)
+        chat_jid: The JID of the chat containing the message
+        first_page: First page to show, starting at 1 (default 1)
+        count: How many pages to show (default 3, at most 5)
+
+    Returns:
+        A JSON status (filename, page_count, pages shown) followed by the page pictures
+    """
+    first_page = max(1, int(first_page or 1))
+    count = max(1, min(int(count or 3), MAX_PDF_PAGE_IMAGES))
+    media_type = whatsapp_get_media_type(message_id, chat_jid)
+    if media_type is None:
+        return [json.dumps({"success": False, "message": "Message not found in this chat"}, ensure_ascii=False)]
+    file_path = whatsapp_download_media(message_id, chat_jid)
+    if not file_path:
+        return [json.dumps({"success": False, "message": "Failed to download the file"}, ensure_ascii=False)]
+    if os.path.splitext(file_path)[1].lower() != ".pdf":
+        return [json.dumps({"success": False, "message": "This file is not a PDF"}, ensure_ascii=False)]
+    try:
+        total = documents.pdf_page_count(file_path)
+        if first_page > total:
+            return [json.dumps({"success": False, "message": f"The PDF has only {total} pages"}, ensure_ascii=False)]
+        pages = documents.render_pdf_pages(file_path, first_page, count)
+    except ImportError:
+        return [json.dumps({"success": False, "message": "pypdfium2 is not installed on the server"}, ensure_ascii=False)]
+    except Exception as e:
+        return [json.dumps({"success": False, "message": f"Could not render the PDF: {e}"[:300]}, ensure_ascii=False)]
+    last = first_page + len(pages) - 1
+    status = {
+        "success": True,
+        "filename": os.path.basename(file_path),
+        "page_count": total,
+        "pages": f"{first_page}-{last}",
+        "next_page": last + 1 if last < total else None,
+    }
+    return [json.dumps(status, ensure_ascii=False)] + [Image(data=b, format="jpeg") for b in pages]
 
 if __name__ == "__main__":
     # Initialize and run the server
