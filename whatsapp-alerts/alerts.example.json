@@ -1,0 +1,12 @@
+{
+  "model": "claude-haiku-5-5",
+  "batch_seconds": 60,
+  "max_calls_per_hour": 40,
+  "quiet_start_hour": 0,
+  "quiet_end_hour": 8,
+  "family_chats": ["отбасы"],
+  "spiritual_chats": ["сапарластар"],
+  "work_group_name_contains": ["314"],
+  "include_direct_chats": true,
+  "ignore_chats": []
+}

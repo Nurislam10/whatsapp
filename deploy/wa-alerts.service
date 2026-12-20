@@ -1,0 +1,14 @@
+[Unit]
+Description=WhatsApp alerts to Telegram (gateway subscriber, Claude Haiku)
+After=network-online.target wa-gateway.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/whatsapp-mcp-app/whatsapp-alerts
+ExecStart=/home/ubuntu/whatsapp-mcp-app/whatsapp-alerts/.venv/bin/python -I /home/ubuntu/whatsapp-mcp-app/whatsapp-alerts/alerter.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

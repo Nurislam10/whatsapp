@@ -120,9 +120,20 @@ class Keys:
         self.save()
         return key
 
+    def reload_if_changed(self):
+        try:
+            mtime = os.path.getmtime(self.path)
+        except OSError:
+            return
+        if mtime != getattr(self, "_mtime", None):
+            with open(self.path, encoding="utf-8") as f:
+                self.data.update(json.load(f))
+            self._mtime = mtime
+
     def check(self, key):
         if not key:
             return None
+        self.reload_if_changed()  # a key made with --new-key works without a restart
         h = hashlib.sha256(key.encode()).hexdigest()
         for k in self.data["keys"]:
             if hmac.compare_digest(k["key_sha256"], h):
@@ -514,7 +525,8 @@ class App:
                 parsed = urllib.parse.urlparse(url)
                 if parsed.scheme not in ("https", "http") or not parsed.netloc:
                     raise ApiError(400, "url must be an http(s) address")
-                if parsed.scheme == "http" and not self.cfg["allow_http_webhooks"]:
+                local = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                if parsed.scheme == "http" and not local and not self.cfg["allow_http_webhooks"]:
                     raise ApiError(400, "url must use https (set allow_http_webhooks to allow http)")
                 events = b.get("events") or ["messages.create"]
                 bad = [e for e in events if e not in EVENT_TYPES]
