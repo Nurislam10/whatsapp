@@ -404,14 +404,15 @@ def list_chats(
         cursor = conn.cursor()
         
         # Build base query
+        last_cols = ("messages.content as last_message, messages.sender as last_sender, "
+                     "messages.is_from_me as last_is_from_me") if include_last_message else \
+                    "NULL as last_message, NULL as last_sender, NULL as last_is_from_me"
         query_parts = ["""
-            SELECT 
+            SELECT
                 chats.jid,
                 chats.name,
                 chats.last_message_time,
-                messages.content as last_message,
-                messages.sender as last_sender,
-                messages.is_from_me as last_is_from_me
+                """ + last_cols + """
             FROM chats
         """]
         
