@@ -3,6 +3,7 @@ from dataclasses import asdict
 from typing import List, Dict, Any, Optional
 import os
 from mcp.server.fastmcp import FastMCP, Image
+import transcribe
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -15,7 +16,8 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    get_media_type as whatsapp_get_media_type
 )
 
 # Initialize FastMCP server
@@ -273,6 +275,35 @@ def download_media(message_id: str, chat_jid: str, include_image: bool = True) -
         status["message"] = "Media downloaded successfully; image too large or unreadable to return inline"
 
     return [json.dumps(status, ensure_ascii=False)]
+
+@mcp.tool()
+def transcribe_audio(message_id: str, chat_jid: str) -> Dict[str, Any]:
+    """Turn a WhatsApp voice message into text.
+
+    Each voice message is sent to the speech-to-text service only once; the
+    text is saved on the server and later calls (and list_messages) return the
+    saved text at no cost. Use the Message ID and Chat JID shown in
+    list_messages for an "[audio - ...]" message.
+
+    Args:
+        message_id: The ID of the voice message
+        chat_jid: The JID of the chat containing the message
+
+    Returns:
+        success, text, cached (true when the saved text was returned), or an error message
+    """
+    cached = transcribe.get_cached(chat_jid, message_id)
+    if cached is not None:
+        return {"success": True, "text": cached, "cached": True}
+    media_type = whatsapp_get_media_type(message_id, chat_jid)
+    if media_type is None:
+        return {"success": False, "message": "Message not found in this chat"}
+    if media_type != "audio":
+        return {"success": False, "message": f"Message is not a voice message (media type: {media_type or 'none'})"}
+    file_path = whatsapp_download_media(message_id, chat_jid)
+    if not file_path:
+        return {"success": False, "message": "Failed to download the audio"}
+    return transcribe.transcribe_file(chat_jid, message_id, file_path)
 
 if __name__ == "__main__":
     # Initialize and run the server

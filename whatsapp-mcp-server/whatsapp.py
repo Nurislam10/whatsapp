@@ -6,6 +6,7 @@ import os.path
 import requests
 import json
 import audio
+import transcribe
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
@@ -178,6 +179,10 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     content_prefix = ""
     if hasattr(message, 'media_type') and message.media_type:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
+        if message.media_type == "audio":
+            text = transcribe.get_cached(message.chat_jid, message.id)
+            if text is not None:
+                content_prefix += f"(transcript: {text}) "
     
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -848,3 +853,18 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+
+def get_media_type(message_id: str, chat_jid: str) -> Optional[str]:
+    """Return the stored media type of a message ('' if it has none, None if not found)."""
+    conn = sqlite3.connect(MESSAGES_DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT media_type FROM messages WHERE id = ? AND chat_jid = ?",
+            (message_id, chat_jid),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return row[0] or ""
