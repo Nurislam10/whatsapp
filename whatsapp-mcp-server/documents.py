@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
 CACHE_DB_PATH = os.environ.get("WA_DOCUMENTS_DB", os.path.join(STORE_DIR, "documents.db"))
 
+EXTRACTOR_VERSION = 2  # bump when extraction improves; older cache rows are redone (free)
 MAX_FILE_BYTES = 100 * 1024 * 1024      # files above this are not opened
 MAX_UNZIPPED_BYTES = 600 * 1024 * 1024  # zip-bomb guard for docx/xlsx/pptx
 MAX_TEXT_CHARS = 2_000_000              # text kept per document
@@ -72,6 +73,10 @@ def _db() -> sqlite3.Connection:
             PRIMARY KEY (chat_jid, message_id)
         )"""
     )
+    try:
+        conn.execute("ALTER TABLE documents ADD COLUMN version INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass  # column already there
     return conn
 
 
@@ -83,15 +88,15 @@ def get_cached(chat_jid: str, message_id: str) -> Optional[Dict[str, Any]]:
         conn = sqlite3.connect(CACHE_DB_PATH, timeout=5)
         try:
             row = conn.execute(
-                "SELECT filename, kind, status, units, text, size_bytes FROM documents "
+                "SELECT filename, kind, status, units, text, size_bytes, version FROM documents "
                 "WHERE chat_jid = ? AND message_id = ?",
                 (chat_jid, message_id),
             ).fetchone()
         finally:
             conn.close()
     except sqlite3.Error:
-        return None
-    if not row:
+        return None  # includes an old table without the version column
+    if not row or (row[6] or 1) < EXTRACTOR_VERSION:
         return None
     return {"filename": row[0], "kind": row[1], "status": row[2], "units": row[3],
             "text": row[4], "size_bytes": row[5]}
@@ -105,14 +110,14 @@ def cached_length(chat_jid: str, message_id: str) -> Optional[int]:
         conn = sqlite3.connect(CACHE_DB_PATH, timeout=5)
         try:
             row = conn.execute(
-                "SELECT length(text), status FROM documents WHERE chat_jid = ? AND message_id = ?",
+                "SELECT length(text), status, version FROM documents WHERE chat_jid = ? AND message_id = ?",
                 (chat_jid, message_id),
             ).fetchone()
         finally:
             conn.close()
     except sqlite3.Error:
         return None
-    if not row:
+    if not row or (row[2] or 1) < EXTRACTOR_VERSION:
         return None
     return row[0] if row[1] == "ok" else 0
 
@@ -122,9 +127,9 @@ def _save(chat_jid: str, message_id: str, filename: str, result: Dict[str, Any],
     try:
         conn.execute(
             "INSERT OR REPLACE INTO documents (chat_jid, message_id, filename, kind, status, units, text, "
-            "size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "size_bytes, created_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (chat_jid, message_id, filename, result["kind"], result["status"], result.get("units"),
-             result["text"], size, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+             result["text"], size, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), EXTRACTOR_VERSION),
         )
         conn.commit()
     finally:
@@ -161,6 +166,112 @@ def _pdf(path: str) -> Tuple[str, int]:
     return "\n\n".join(parts), n
 
 
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+def _local(el) -> Tuple[str, str]:
+    tag = el.tag if isinstance(el.tag, str) else ""
+    if tag.startswith("{"):
+        ns, name = tag[1:].split("}", 1)
+        return ns, name
+    return "", tag
+
+
+def _wrap(t: str) -> str:
+    t = t.strip()
+    return t if len(t) <= 1 or t.isalnum() else f"({t})"
+
+
+def _m_child(el, name: str):
+    for c in el:
+        if _local(c) == (M_NS, name):
+            return c
+    return None
+
+
+def _m_val(el, pr: str, attr: str, default: str) -> str:
+    prop = _m_child(el, pr)
+    if prop is not None:
+        a = _m_child(prop, attr)
+        if a is not None:
+            return a.get(f"{{{M_NS}}}val", default)
+    return default
+
+
+def _omml(el) -> str:
+    """Turn a Word equation (OMML) into plain linear text, e.g. n(n-1)/2."""
+    ns, name = _local(el)
+
+    def sub(n: str) -> str:
+        c = _m_child(el, n)
+        return _omml(c) if c is not None else ""
+
+    if ns == M_NS:
+        if name == "t":
+            return el.text or ""
+        if name.endswith("Pr"):
+            return ""
+        if name == "f":
+            return f"{_wrap(sub('num'))}/{_wrap(sub('den'))}"
+        if name == "sSup":
+            return f"{sub('e')}^{_wrap(sub('sup'))}"
+        if name == "sSub":
+            return f"{sub('e')}_{_wrap(sub('sub'))}"
+        if name == "sSubSup":
+            return f"{sub('e')}_{_wrap(sub('sub'))}^{_wrap(sub('sup'))}"
+        if name == "rad":
+            deg = sub("deg").strip()
+            return (f"{deg}√" if deg else "√") + _wrap(sub("e"))
+        if name == "d":
+            beg = _m_val(el, "dPr", "begChr", "(")
+            end = _m_val(el, "dPr", "endChr", ")")
+            sep = _m_val(el, "dPr", "sepChr", ",")
+            return beg + sep.join(_omml(c) for c in el if _local(c) == (M_NS, "e")) + end
+        if name == "nary":
+            chr_ = _m_val(el, "naryPr", "chr", "∫")
+            lo, hi = sub("sub").strip(), sub("sup").strip()
+            return chr_ + (f"_{_wrap(lo)}" if lo else "") + (f"^{_wrap(hi)}" if hi else "") + " " + sub("e")
+        if name == "func":
+            return f"{sub('fName')} {sub('e')}".strip()
+        if name == "eqArr":
+            return "; ".join(_omml(c) for c in el if _local(c) == (M_NS, "e"))
+    if ns == W_NS and name == "t":
+        return el.text or ""
+    return "".join(_omml(c) for c in el)
+
+
+def _para_text(el) -> str:
+    """Text of a Word paragraph in reading order, equations included."""
+    out: List[str] = []
+
+    def walk(node) -> None:
+        ns, name = _local(node)
+        if ns == M_NS and name in ("oMath", "oMathPara"):
+            if name == "oMathPara":
+                out.append(" ".join(_omml(c) for c in node if _local(c) == (M_NS, "oMath")))
+            else:
+                out.append(_omml(node))
+            return
+        if ns == W_NS:
+            if name in ("del", "moveFrom", "pPr", "rPr", "instrText", "delText"):
+                return
+            if name == "t":
+                out.append(node.text or "")
+                return
+            if name == "tab":
+                out.append("\t")
+                return
+            if name in ("br", "cr"):
+                out.append("\n")
+                return
+        for c in node:
+            walk(c)
+
+    walk(el)
+    return "".join(out)
+
+
 def _docx_table(table) -> str:
     rows = []
     for row in table.rows:
@@ -170,7 +281,7 @@ def _docx_table(table) -> str:
             if c._tc is last:
                 continue
             last = c._tc
-            cells.append(" ".join(c.text.split()))
+            cells.append(" ".join(" ".join(_para_text(p) for p in c._tc.iter(f"{{{W_NS}}}p")).split()))
         rows.append(" | ".join(cells))
     return "\n".join(rows)
 
@@ -179,21 +290,26 @@ def _docx(path: str) -> Tuple[str, int]:
     _check_zip(path)
     import docx
     from docx.table import Table
-    from docx.text.paragraph import Paragraph
     d = docx.Document(path)
     parts: List[str] = []
     for block in d.element.body.iterchildren():
-        tag = block.tag.rsplit("}", 1)[-1]
+        tag = block.tag.rsplit("}", 1)[-1] if isinstance(block.tag, str) else ""
         if tag == "p":
-            t = Paragraph(block, d).text.strip()
+            t = _para_text(block).strip()
             if t:
                 parts.append(t)
         elif tag == "tbl":
             parts.append("[table]\n" + _docx_table(Table(block, d)))
+        elif tag == "sdt":  # content controls: take their paragraphs
+            for p in block.iter(f"{{{W_NS}}}p"):
+                t = _para_text(p).strip()
+                if t:
+                    parts.append(t)
     for s in d.sections:
         for label, hf in (("header", s.header), ("footer", s.footer)):
             try:
-                t = "\n".join(p.text for p in hf.paragraphs if p.text.strip())
+                lines = [_para_text(p._p).strip() for p in hf.paragraphs]
+                t = "\n".join(x for x in lines if x)
             except Exception:
                 t = ""
             if t and f"[{label}] {t}" not in parts:
@@ -265,7 +381,7 @@ def _pptx(path: str) -> Tuple[str, int]:
         notes = ""
         if slide.has_notes_slide:
             notes = (slide.notes_slide.notes_text_frame.text or "").strip() if slide.notes_slide.notes_text_frame else ""
-        block = f"--- slide {i} ---\n" + ("\n".join(lines) if lines else "(no text on this slide, pictures only)")
+        block = f"--- slide {i} ---\n" + ("\n".join(lines) if lines else "(no text on this slide, pictures only: see view_document_pages)")
         if notes:
             block += f"\n[speaker notes] {notes}"
         parts.append(block)
@@ -394,6 +510,60 @@ def render_pdf_pages(path: str, first_page: int, count: int) -> List[bytes]:
         return out
     finally:
         pdf.close()
+
+
+def _to_jpeg(img) -> bytes:
+    img.thumbnail((1600, 1600))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def _slide_picture(slide) -> Optional[bytes]:
+    """The largest picture on a slide (slides made of one big image), or None."""
+    best, best_area = None, 0
+    stack = list(slide.shapes)
+    while stack:
+        sh = stack.pop()
+        if hasattr(sh, "shapes") and getattr(sh, "shape_type", None) == 6:  # group
+            stack.extend(sh.shapes)
+            continue
+        try:
+            blob = sh.image.blob
+        except Exception:
+            continue
+        area = int(sh.width or 0) * int(sh.height or 0)
+        if area >= best_area:
+            best, best_area = blob, area
+    return best
+
+
+def pptx_slide_count(path: str) -> int:
+    _check_zip(path)
+    from pptx import Presentation
+    return len(Presentation(path).slides)
+
+
+def render_pptx_slides(path: str, first_slide: int, count: int) -> List[Tuple[int, Optional[bytes]]]:
+    """(slide number, JPEG of its largest picture or None) for the asked slides."""
+    _check_zip(path)
+    from PIL import Image as PILImage
+    from pptx import Presentation
+    prs = Presentation(path)
+    slides = list(prs.slides)
+    out: List[Tuple[int, Optional[bytes]]] = []
+    for n in range(first_slide, min(len(slides), first_slide - 1 + count) + 1):
+        blob = _slide_picture(slides[n - 1])
+        jpeg = None
+        if blob:
+            try:
+                jpeg = _to_jpeg(PILImage.open(io.BytesIO(blob)))
+            except Exception:
+                jpeg = None  # e.g. a vector (EMF/WMF) picture Pillow can't open
+        out.append((n, jpeg))
+    return out
 
 
 def pdf_page_count(path: str) -> int:

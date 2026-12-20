@@ -319,7 +319,8 @@ def read_document(message_id: str, chat_jid: str, offset: int = 0, max_chars: in
     later calls return the saved text. Long documents come in parts: pass the
     returned next_offset as offset to read on. Pages, slides and sheets are
     marked "--- page N ---", "--- slide N ---", "--- sheet: NAME ---".
-    A scanned PDF has no text layer: use view_pdf_pages to see its pages.
+    A scanned PDF, or slides made of pictures, have no text: use
+    view_document_pages to see them.
 
     Args:
         message_id: The ID of the document message (from list_messages)
@@ -369,58 +370,70 @@ def read_document(message_id: str, chat_jid: str, offset: int = 0, max_chars: in
         "next_offset": end if end < total else None,
         "cached": record.get("cached", False),
     }
+    picture_slides = text.count("pictures only: see view_document_pages")
     if record.get("status") == "no_text":
         status["message"] = ("No text layer in this file (probably a scan or pictures only). "
-                             + ("Use view_pdf_pages to look at the pages." if record.get("kind") == "pdf" else ""))
+                             + ("Use view_document_pages to look at the pages." if record.get("kind") in ("pdf", "pptx") else ""))
+    elif record.get("kind") == "pptx" and picture_slides:
+        status["message"] = (f"{picture_slides} of {record.get('units')} slides are pictures without text; "
+                             "use view_document_pages to look at them.")
     elif offset >= total and total:
         status["message"] = "offset is past the end of the text"
     return [json.dumps(status, ensure_ascii=False), part]
 
-MAX_PDF_PAGE_IMAGES = 5
+MAX_PAGE_IMAGES = 5
 
 @mcp.tool(structured_output=False)
-def view_pdf_pages(message_id: str, chat_jid: str, first_page: int = 1, count: int = 3) -> List[Any]:
-    """Show pages of a PDF sent on WhatsApp as pictures, for scanned PDFs or
-    pages with charts, tables or handwriting that read_document can't get.
-    Rendered on the server for free.
+def view_document_pages(message_id: str, chat_jid: str, first_page: int = 1, count: int = 3) -> List[Any]:
+    """Show pages of a PDF, or slides of a PowerPoint, sent on WhatsApp as
+    pictures. Use it for scanned PDFs, slides made of pictures, or pages with
+    charts, tables or handwriting that read_document can't get as text.
+    Done on the server for free.
 
     Args:
-        message_id: The ID of the PDF message (from list_messages)
+        message_id: The ID of the PDF or .pptx message (from list_messages)
         chat_jid: The JID of the chat containing the message
-        first_page: First page to show, starting at 1 (default 1)
-        count: How many pages to show (default 3, at most 5)
+        first_page: First page or slide to show, starting at 1 (default 1)
+        count: How many to show (default 3, at most 5)
 
     Returns:
-        A JSON status (filename, page_count, pages shown) followed by the page pictures
+        A JSON status (filename, page_count, pages shown, next_page) followed by the pictures
     """
     first_page = max(1, int(first_page or 1))
-    count = max(1, min(int(count or 3), MAX_PDF_PAGE_IMAGES))
-    media_type = whatsapp_get_media_type(message_id, chat_jid)
-    if media_type is None:
+    count = max(1, min(int(count or 3), MAX_PAGE_IMAGES))
+    if whatsapp_get_media_type(message_id, chat_jid) is None:
         return [json.dumps({"success": False, "message": "Message not found in this chat"}, ensure_ascii=False)]
     file_path = whatsapp_download_media(message_id, chat_jid)
     if not file_path:
         return [json.dumps({"success": False, "message": "Failed to download the file"}, ensure_ascii=False)]
-    if os.path.splitext(file_path)[1].lower() != ".pdf":
-        return [json.dumps({"success": False, "message": "This file is not a PDF"}, ensure_ascii=False)]
+    ext = os.path.splitext(file_path)[1].lower()
+    status: Dict[str, Any] = {"success": True, "filename": os.path.basename(file_path)}
+    images: List[Any] = []
     try:
-        total = documents.pdf_page_count(file_path)
-        if first_page > total:
-            return [json.dumps({"success": False, "message": f"The PDF has only {total} pages"}, ensure_ascii=False)]
-        pages = documents.render_pdf_pages(file_path, first_page, count)
-    except ImportError:
-        return [json.dumps({"success": False, "message": "pypdfium2 is not installed on the server"}, ensure_ascii=False)]
+        if ext == ".pdf":
+            total = documents.pdf_page_count(file_path)
+            if first_page > total:
+                return [json.dumps({"success": False, "message": f"The PDF has only {total} pages"}, ensure_ascii=False)]
+            images = [Image(data=b, format="jpeg") for b in documents.render_pdf_pages(file_path, first_page, count)]
+            last = first_page + len(images) - 1
+        elif ext in (".pptx", ".pptm"):
+            total = documents.pptx_slide_count(file_path)
+            if first_page > total:
+                return [json.dumps({"success": False, "message": f"The presentation has only {total} slides"}, ensure_ascii=False)]
+            slides = documents.render_pptx_slides(file_path, first_page, count)
+            missing = [n for n, b in slides if b is None]
+            images = [Image(data=b, format="jpeg") for n, b in slides if b is not None]
+            last = slides[-1][0] if slides else first_page - 1
+            if missing:
+                status["no_picture_on_slides"] = missing
+        else:
+            return [json.dumps({"success": False, "message": "Only PDF and .pptx files can be shown as pictures"}, ensure_ascii=False)]
+    except ImportError as e:
+        return [json.dumps({"success": False, "message": f"library missing on the server: {e.name or e}"}, ensure_ascii=False)]
     except Exception as e:
-        return [json.dumps({"success": False, "message": f"Could not render the PDF: {e}"[:300]}, ensure_ascii=False)]
-    last = first_page + len(pages) - 1
-    status = {
-        "success": True,
-        "filename": os.path.basename(file_path),
-        "page_count": total,
-        "pages": f"{first_page}-{last}",
-        "next_page": last + 1 if last < total else None,
-    }
-    return [json.dumps(status, ensure_ascii=False)] + [Image(data=b, format="jpeg") for b in pages]
+        return [json.dumps({"success": False, "message": f"Could not render the file: {e}"[:300]}, ensure_ascii=False)]
+    status.update({"page_count": total, "pages": f"{first_page}-{last}", "next_page": last + 1 if last < total else None})
+    return [json.dumps(status, ensure_ascii=False)] + images
 
 if __name__ == "__main__":
     # Initialize and run the server
