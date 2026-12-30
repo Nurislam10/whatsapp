@@ -480,7 +480,9 @@ def setup(cfg):
         sys.exit("already set up (webhook %s)" % secrets["webhook_id"])
     url = "http://%s:%d/hook" % (cfg["listen_host"], cfg["listen_port"])
     wh = http_json(cfg["gateway_url"] + "/v1/webhooks",
-                   {"name": "telegram-alerts", "url": url, "events": ["messages.create", "connection.status"]},
+                   {"name": "telegram-alerts", "url": url, "events": ["messages.create", "connection.status"],
+                    # the personal number is private in the gateway: name it to receive it
+                    "filter": {"connection_ids": ["wa-main"]}},
                    headers={"X-Api-Key": key})
     secrets.update({"gateway_key": key, "webhook_secret": wh["secret"], "webhook_id": wh["id"]})
     secrets.setdefault("anthropic_api_key", "")

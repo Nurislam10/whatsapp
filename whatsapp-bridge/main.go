@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -43,13 +44,20 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db  *sql.DB
+	dir string // folder that holds messages.db and downloaded media
 }
 
-// Initialize message store
+// Initialize the message store of the main number (folder "store").
 func NewMessageStore() (*MessageStore, error) {
+	return NewMessageStoreAt("store")
+}
+
+// NewMessageStoreAt opens (or creates) messages.db in dir. Each extra number
+// managed by the sessions mode has its own dir, so numbers never mix.
+func NewMessageStoreAt(dir string) (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -57,7 +65,7 @@ func NewMessageStore() (*MessageStore, error) {
 	// WAL + busy_timeout: the MCP server and the watcher read this file while
 	// the bridge writes. Without them a concurrent read can make a write fail
 	// with "database is locked", and that message would be lost.
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=10000")
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(dir, "messages.db")+"?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=10000")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -113,7 +121,7 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create status table: %v", err)
 	}
 
-	return &MessageStore{db: db}, nil
+	return &MessageStore{db: db, dir: dir}, nil
 }
 
 func columnExists(db *sql.DB, table, column string) bool {
@@ -652,7 +660,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", safePathComponent(chatJID))
+	chatDir := filepath.Join(messageStore.dir, safePathComponent(chatJID))
 	localPath := ""
 
 	// Get media info from the database
@@ -922,6 +930,16 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 }
 
 func main() {
+	// "--sessions DIR" runs the multi-number manager (sessions.go) instead of
+	// the single main number below. Without flags nothing changes.
+	sessionsDir := flag.String("sessions", "", "run the multi-number manager with this folder")
+	sessionsPort := flag.Int("port", 8081, "port of the manager's local API (with --sessions)")
+	flag.Parse()
+	if *sessionsDir != "" {
+		runManager(*sessionsDir, *sessionsPort)
+		return
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")

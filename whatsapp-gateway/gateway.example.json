@@ -9,5 +9,8 @@
   "send_per_minute": 10,
   "retry_seconds": 60,
   "max_attempts": 60,
-  "timeout_seconds": 5
+  "timeout_seconds": 5,
+  "sessions_url": "http://127.0.0.1:8081",
+  "main_connection_name": "Негізгі нөмір",
+  "private_connections": ["wa-main"]
 }

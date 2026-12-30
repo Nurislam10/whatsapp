@@ -14,6 +14,13 @@ not to the bridge itself:
   is at-least-once; event_id is stable so receivers can deduplicate.
 - REST API (X-Api-Key, scoped keys): chats, messages, contacts, connection
   state, webhook management, signed media links, and sending (off by default).
+- Several numbers (connections). The main number ("wa-main") is the old
+  single bridge. Extra numbers live in the sessions manager (bridge run with
+  --sessions) and are added by QR code: from the panel at /panel, through the
+  API, or through a secret link /connect/<id>?t=... that the number's owner
+  opens without access to the panel. Numbers listed in private_connections
+  (by default the main, personal number) reach a webhook only when the
+  webhook names them in filter.connection_ids.
 
 Standard library only, Python 3.8+.
   python3 -I gateway.py --config gateway.json            run
@@ -40,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wa_store import Store, iso, parse_ts  # noqa: E402
+from panel import CONNECT_HTML, PAGE_HEADERS, PANEL_HTML  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -64,11 +72,77 @@ DEFAULTS = {
     "send_per_minute": 10,
     "allow_http_webhooks": False,
     "keep_delivered_days": 7,
+    # Extra numbers (bridge run with --sessions DIR --port 8081).
+    "sessions_url": "http://127.0.0.1:8081",
+    "sessions_dir": os.path.join(HERE, "..", "whatsapp-bridge", "sessions"),
+    "main_connection_name": "Негізгі нөмір",
+    # Numbers whose chats reach a webhook only if the webhook names them.
+    "private_connections": ["wa-main"],
 }
 
 EVENT_TYPES = {"messages.create", "connection.status"}
 SCOPES = {"read", "webhooks", "send", "admin"}
-PROBLEM_STATES = {"logged_out", "stream_replaced", "temporary_ban", "connect_failure", "client_outdated", "needs_qr"}
+PROBLEM_STATES = {"logged_out", "stream_replaced", "temporary_ban", "connect_failure", "client_outdated", "needs_qr",
+                  "qr_timeout", "pair_error"}
+QR_STATES = {"needs_qr", "qr_timeout", "logged_out", "passkey_confirm", "passkey_request", "pair_error"}
+AUTH_STATES = {"temporary_ban", "stream_replaced", "client_outdated"}
+
+
+def status_fields(state):
+    """Radist-style status: (status_type good|bad, status_subtype)."""
+    if state == "connected":
+        return "good", "normal"
+    if state in QR_STATES:
+        return "bad", "whatsapp_qr_not_scanned"
+    if state in AUTH_STATES:
+        return "bad", "generic_authorization_error"
+    return "bad", "generic_connection_error"
+
+
+class Connections:
+    """The main number plus the extra numbers listed in sessions.json."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.main_id = cfg["connection_id"]
+        self._stores = {}
+        self._lock = threading.Lock()
+
+    def all(self):
+        out = [{"id": self.main_id, "kind": "main", "name": self.cfg["main_connection_name"],
+                "store_dir": self.cfg["store_dir"], "created_at": None}]
+        path = os.path.join(self.cfg["sessions_dir"], "sessions.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                infos = json.load(f) or []
+        except (OSError, ValueError):
+            infos = []
+        for i in infos:
+            cid = str(i.get("id") or "")
+            if not cid.startswith("wa-") or not all(ch.isalnum() or ch == "-" for ch in cid) or cid == self.main_id:
+                continue
+            out.append({"id": cid, "kind": "session", "name": i.get("name") or cid,
+                        "store_dir": os.path.join(self.cfg["sessions_dir"], cid), "created_at": i.get("created_at")})
+        return out
+
+    def get(self, cid):
+        cid = cid or self.main_id
+        return next((c for c in self.all() if c["id"] == cid), None)
+
+    def store(self, c):
+        with self._lock:
+            st = self._stores.get(c["id"])
+            if st is None:
+                st = self._stores[c["id"]] = Store(c["store_dir"])
+            return st
+
+    def private(self, cid):
+        return cid in (self.cfg.get("private_connections") or [])
+
+    def clear_caches(self):
+        with self._lock:
+            for st in self._stores.values():
+                st.clear_cache()
 
 
 def log(msg):
@@ -140,9 +214,17 @@ class Keys:
                 return k
         return None
 
-    def sign_media(self, chat_id, message_id, exp):
-        msg = ("%s|%s|%d" % (chat_id, message_id, exp)).encode()
+    def sign_media(self, chat_id, message_id, exp, conn=None):
+        if conn:
+            msg = ("%s|%s|%s|%d" % (conn, chat_id, message_id, exp)).encode()
+        else:  # main number: same signature as before, old links stay valid
+            msg = ("%s|%s|%d" % (chat_id, message_id, exp)).encode()
         return hmac.new(self.data["media_secret"].encode(), msg, hashlib.sha256).hexdigest()[:32]
+
+    def connect_token(self, conn):
+        """Secret of the public QR link of one number (like Radist's connect_url)."""
+        msg = ("connect|%s" % conn).encode()
+        return hmac.new(self.data["media_secret"].encode(), msg, hashlib.sha256).hexdigest()[:40]
 
 
 # ---------- gateway database ----------
@@ -208,6 +290,14 @@ def webhook_public(r):
             "filter": json.loads(r["filter"]), "active": bool(r["active"]), "created_at": iso(r["created_at"])}
 
 
+def connection_matches(flt, conn_id, private):
+    """filter.connection_ids: only these numbers. Without it: every number that is not private."""
+    ids = (flt or {}).get("connection_ids")
+    if ids:
+        return conn_id in ids
+    return not private
+
+
 def chat_matches(flt, chat_id):
     """Filter: {"chat_ids": [...], "exclude_chat_ids": [...], "groups": bool, "direct": bool}."""
     if not flt:
@@ -227,97 +317,132 @@ def chat_matches(flt, chat_id):
 # ---------- dispatcher ----------
 
 class Dispatcher:
-    def __init__(self, cfg, db, store, keys):
-        self.cfg, self.db, self.store, self.keys = cfg, db, store, keys
+    def __init__(self, cfg, db, conns, keys):
+        self.cfg, self.db, self.conns, self.keys = cfg, db, conns, keys
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=cfg["delivery_workers"])
         self.inflight = set()
         self.inflight_lock = threading.Lock()
 
-    def media_url(self, chat_id, message_id):
+    def media_url(self, chat_id, message_id, conn=None):
+        conn = None if conn in (None, self.conns.main_id) else conn
         exp = int(time.time()) + self.cfg["media_url_ttl_seconds"]
-        sig = self.keys.sign_media(chat_id, message_id, exp)
-        return "%s/v1/media/%s/%s?exp=%d&sig=%s" % (
+        sig = self.keys.sign_media(chat_id, message_id, exp, conn)
+        url = "%s/v1/media/%s/%s?exp=%d&sig=%s" % (
             self.cfg["public_base_url"].rstrip("/"), urllib.parse.quote(chat_id, safe=""),
             urllib.parse.quote(message_id, safe=""), exp, sig)
+        return url + ("&c=" + urllib.parse.quote(conn, safe="") if conn else "")
+
+    def media_url_fn(self, conn):
+        return lambda chat_id, message_id: self.media_url(chat_id, message_id, conn)
 
     def envelope(self, event_type, event_id, event):
         return {"company_id": self.cfg["account_id"], "event_type": event_type, "event_id": event_id,
                 "sent_at": iso(now_ms()), "event": event}
 
-    def message_event(self, row, chat_names):
-        chat = self.store.chat_obj(row["chat_jid"], chat_names.get(row["chat_jid"]))
-        msg = self.store.message_obj(row, media_url_fn=self.media_url)
-        event_id = hashlib.sha256(("%s|%s" % (row["chat_jid"], row["id"])).encode()).hexdigest()[:32]
+    def message_event(self, row, chat_names, c, store):
+        chat = store.chat_obj(row["chat_jid"], chat_names.get(row["chat_jid"]))
+        msg = store.message_obj(row, media_url_fn=self.media_url_fn(c["id"]))
+        key = "%s|%s" % (row["chat_jid"], row["id"])
+        if c["kind"] != "main":  # main keeps its old event ids
+            key = c["id"] + "|" + key
+        event_id = hashlib.sha256(key.encode()).hexdigest()[:32]
         return event_id, self.envelope("messages.create", event_id, {
-            "connection_id": self.cfg["connection_id"],
+            "connection_id": c["id"],
             "contact_id": chat["phone"] or row["chat_jid"],
             "chat_id": row["chat_jid"],
             "chat": chat,
             "message": msg,
         })
 
-    def enqueue(self, con, event_type, event_id, payload, chat_id=None):
+    def enqueue(self, con, event_type, event_id, payload, conn_id, chat_id=None):
         hooks = con.execute("SELECT id, events, filter FROM webhooks WHERE active=1").fetchall()
         body = json.dumps(payload, ensure_ascii=False)
+        private = self.conns.private(conn_id)
         n = 0
         for h in hooks:
             if event_type not in json.loads(h["events"]):
                 continue
-            if chat_id and not chat_matches(json.loads(h["filter"]), chat_id):
+            flt = json.loads(h["filter"])
+            if not connection_matches(flt, conn_id, private):
+                continue
+            if chat_id and not chat_matches(flt, chat_id):
                 continue
             con.execute("INSERT OR IGNORE INTO outbox (webhook_id, event_id, event_type, payload, next_at, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)", (h["id"], event_id, event_type, body, now_ms(), now_ms()))
             n += 1
         return n
 
+    def state_key(self, c, name):
+        return name if c["kind"] == "main" else "%s:%s" % (name, c["id"])
+
     def collect(self):
         con = self.db.connect()
         try:
-            cursor = self.db.get_state(con, "cursor")
-            if cursor is None:
-                cursor = self.store.max_received_at() or now_ms()
-                self.db.set_state(con, "cursor", cursor)
-                log("first start: events begin from now (cursor %s)" % cursor)
-                return
-            rows = self.store.new_messages(cursor)
-            if rows:
-                chat_names = self.store.chat_names()
-                max_age = self.cfg["max_message_age_hours"] * 3600 * 1000
-                con.execute("BEGIN IMMEDIATE")
-                queued = 0
+            for c in self.conns.all():
+                try:
+                    self.collect_one(con, c)
+                except sqlite3.Error as e:
+                    # A new number has no messages.db until the manager makes it.
+                    if c["kind"] == "main":
+                        raise
+                    if "no such table" not in str(e) and "unable to open" not in str(e):
+                        log("connection %s: %s" % (c["id"], e))
+        finally:
+            con.close()
+
+    def collect_one(self, con, c):
+        store = self.conns.store(c)
+        ckey = self.state_key(c, "cursor")
+        cursor = self.db.get_state(con, ckey)
+        if cursor is None:
+            cursor = store.max_received_at() or now_ms()
+            self.db.set_state(con, ckey, cursor)
+            log("%s: events begin from now (cursor %s)" % (c["id"], cursor))
+            return
+        rows = store.new_messages(cursor)
+        if rows:
+            chat_names = store.chat_names()
+            max_age = self.cfg["max_message_age_hours"] * 3600 * 1000
+            con.execute("BEGIN IMMEDIATE")
+            queued = 0
+            try:
                 for r in rows:
                     cursor = max(cursor, r["received_at"])
                     ts = parse_ts(r["timestamp"]) or r["received_at"]
                     if r["received_at"] - ts > max_age:
                         continue  # old history from a sync, not a new message
-                    event_id, payload = self.message_event(r, chat_names)
-                    queued += self.enqueue(con, "messages.create", event_id, payload, r["chat_jid"])
-                self.db.set_state(con, "cursor", cursor)
+                    event_id, payload = self.message_event(r, chat_names, c, store)
+                    queued += self.enqueue(con, "messages.create", event_id, payload, c["id"], r["chat_jid"])
+                self.db.set_state(con, ckey, cursor)
                 con.execute("COMMIT")
-                if queued:
-                    log("queued %d delivery(ies) for %d message(s)" % (queued, len(rows)))
-            self.health(con)
-        finally:
-            con.close()
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+            if queued:
+                log("%s: queued %d delivery(ies) for %d message(s)" % (c["id"], queued, len(rows)))
+        self.health(con, c, store)
 
-    def health(self, con):
-        st = self.store.bridge_status()
+    def health(self, con, c, store):
+        st = store.bridge_status()
         state = (st.get("state") or {}).get("value", "unknown")
         hb = (st.get("heartbeat") or {}).get("updated_at") or 0
         if now_ms() - hb > 3 * 60 * 1000:
             state = "bridge_down"
-        prev = self.db.get_state(con, "bridge_state")
+        skey = self.state_key(c, "bridge_state")
+        prev = self.db.get_state(con, skey)
         if prev == state:
             return
-        self.db.set_state(con, "bridge_state", state)
+        self.db.set_state(con, skey, state)
         if prev is None:
             return
         event_id = uuid.uuid4().hex
+        stype, ssub = status_fields(state)
         payload = self.envelope("connection.status", event_id, {
-            "connection_id": self.cfg["connection_id"], "state": state, "previous_state": prev,
+            "connection_id": c["id"], "state": state, "previous_state": prev,
+            "status_type": stype, "status_subtype": ssub,
             "problem": state in PROBLEM_STATES or state == "bridge_down", "at": iso(now_ms())})
-        self.enqueue(con, "connection.status", event_id, payload)
-        log("connection.status %s -> %s" % (prev, state))
+        self.enqueue(con, "connection.status", event_id, payload, c["id"])
+        log("%s: connection.status %s -> %s" % (c["id"], prev, state))
 
     def deliver_due(self):
         con = self.db.connect()
@@ -396,7 +521,7 @@ class Dispatcher:
                 self.deliver_due()
                 if time.time() - last_cleanup > 3600:
                     self.cleanup()
-                    self.store.clear_cache()
+                    self.conns.clear_caches()
                     last_cleanup = time.time()
             except Exception as e:
                 log("dispatcher error: %s" % e)
@@ -412,8 +537,8 @@ class ApiError(Exception):
 
 
 class App:
-    def __init__(self, cfg, db, store, keys, dispatcher):
-        self.cfg, self.db, self.store, self.keys, self.dispatcher = cfg, db, store, keys, dispatcher
+    def __init__(self, cfg, db, conns, keys, dispatcher):
+        self.cfg, self.db, self.conns, self.keys, self.dispatcher = cfg, db, conns, keys, dispatcher
         self.send_times = []
         self.send_lock = threading.Lock()
 
@@ -440,6 +565,162 @@ class App:
         except Exception as e:
             raise ApiError(502, "bridge unreachable: %s" % e)
 
+    def manager(self, method, path, payload=None, raw=False):
+        """Call the sessions manager (extra numbers). raw=True returns bytes."""
+        url = self.cfg["sessions_url"].rstrip("/") + path
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
+                return resp.status, (body if raw else json.loads(body.decode() or "{}"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode() or "{}")
+            except ValueError:
+                return e.code, {}
+        except Exception as e:
+            raise ApiError(502, "numbers manager unreachable: %s" % e)
+
+    def live_sessions(self):
+        try:
+            status, data = self.manager("GET", "/sessions")
+        except ApiError:
+            return None
+        if status != 200 or not isinstance(data, list):
+            return None
+        return {d.get("connection_id"): d for d in data}
+
+    def conn_or_404(self, cid):
+        c = self.conns.get(cid)
+        if not c:
+            raise ApiError(404, "no such connection")
+        return c
+
+    def session_or_400(self, cid):
+        c = self.conn_or_404(cid)
+        if c["kind"] != "session":
+            raise ApiError(400, "the main number is managed by its own bridge, not here")
+        return c
+
+    def conn_view(self, c, live, with_secret):
+        st = {}
+        try:
+            st = self.conns.store(c).bridge_status()
+        except sqlite3.Error:
+            pass
+        state = (st.get("state") or {}).get("value", "unknown")
+        hb = (st.get("heartbeat") or {}).get("updated_at") or 0
+        out = {"connection_id": c["id"], "name": c["name"], "kind": c["kind"], "type": "whatsapp_web",
+               "private": self.conns.private(c["id"]), "created_at": c["created_at"],
+               "state_detail": (st.get("state_detail") or {}).get("value") if state != "connected" else None,
+               "phone": (st.get("phone") or {}).get("value"), "push_name": None,
+               "qr_available": False, "logged_in": None, "heartbeat": (st.get("heartbeat") or {}).get("value"),
+               "send_enabled": bool(self.cfg["allow_send"])}
+        if c["kind"] == "session":
+            d = (live or {}).get(c["id"])
+            if d:
+                state = d.get("state") or state
+                out.update(state_detail=d.get("state_detail") or None, phone=d.get("phone") or out["phone"],
+                           push_name=d.get("push_name"), qr_available=bool(d.get("qr_available")),
+                           logged_in=bool(d.get("logged_in")))
+            elif live is None or now_ms() - hb > 3 * 60 * 1000:
+                state = "bridge_down"
+            if with_secret:
+                out["connect_url"] = "%s/connect/%s?t=%s" % (self.cfg["public_base_url"].rstrip("/"),
+                                                             urllib.parse.quote(c["id"]), self.keys.connect_token(c["id"]))
+        elif now_ms() - hb > 3 * 60 * 1000:
+            state = "bridge_down"
+        out["state"] = state
+        out["status_type"], out["status_subtype"] = status_fields(state)
+        return out
+
+    def is_admin(self, key):
+        return bool(key) and "admin" in key["scopes"]
+
+    def connections(self, method, p, body, key):
+        if not p and method == "GET":
+            self.need(key, "read")
+            live = self.live_sessions()
+            return 200, [self.conn_view(c, live, self.is_admin(key)) for c in self.conns.all()]
+        if not p and method == "POST":
+            self.need(key, "admin")
+            name = str((body or {}).get("name") or "").strip()
+            if not name or len(name) > 60:
+                raise ApiError(400, "name is required (up to 60 characters)")
+            status, res = self.manager("POST", "/sessions", {"name": name})
+            if status != 201:
+                raise ApiError(502, "numbers manager: %s" % res.get("message", status))
+            c = self.conn_or_404(res.get("connection_id"))
+            log("connection %s added by key %s" % (c["id"], key["name"]))
+            return 201, self.conn_view(c, {c["id"]: res}, True)
+        cid = p[0]
+        if len(p) == 1 and method == "GET":
+            self.need(key, "read")
+            return 200, self.conn_view(self.conn_or_404(cid), self.live_sessions(), self.is_admin(key))
+        if len(p) == 1 and method == "DELETE":
+            self.need(key, "admin")
+            c = self.session_or_400(cid)
+            if (body or {}).get("confirm") is not True:
+                raise ApiError(400, 'send {"confirm": true}: the number is logged out of WhatsApp and removed')
+            status, res = self.manager("DELETE", "/sessions/" + urllib.parse.quote(c["id"]))
+            if status != 200:
+                raise ApiError(502, "numbers manager: %s" % res.get("message", status))
+            log("connection %s removed by key %s" % (c["id"], key["name"]))
+            return 200, {"deleted": c["id"]}
+        if p[1:] == ["qr.png"] and method == "GET":
+            self.need(key, "admin")
+            c = self.session_or_400(cid)
+            status, data = self.manager("GET", "/sessions/%s/qr.png" % urllib.parse.quote(c["id"]), raw=True)
+            if status != 200:
+                raise ApiError(404, "no QR code right now")
+            return 200, ("image/png", data)
+        if p[1:] == ["qr"] and method == "POST":
+            self.need(key, "admin")
+            c = self.session_or_400(cid)
+            status, res = self.manager("POST", "/sessions/%s/pair" % urllib.parse.quote(c["id"]))
+            if status != 200:
+                raise ApiError(502, "numbers manager: %s" % res.get("message", status))
+            return 200, self.conn_view(c, {c["id"]: res}, True)
+        if p[1:] == ["passkey-confirm"] and method == "POST":
+            self.need(key, "admin")
+            c = self.session_or_400(cid)
+            status, res = self.manager("POST", "/sessions/%s/passkey-confirm" % urllib.parse.quote(c["id"]))
+            if status != 200:
+                raise ApiError(400, res.get("message", "could not confirm"))
+            return 200, {"confirmed": True}
+        raise ApiError(404, "not found")
+
+    def connect_page_api(self, method, path, query):
+        """Public QR link of one number: /connect/<id>/{state,qr.png,qr,passkey-confirm}?t=..."""
+        parts = [urllib.parse.unquote(x) for x in path.strip("/").split("/")]
+        c = self.conns.get(parts[1]) if len(parts) >= 2 else None
+        token = (query.get("t") or [""])[0]
+        if not c or c["kind"] != "session" or not hmac.compare_digest(token, self.keys.connect_token(c["id"])):
+            raise ApiError(403, "invalid link")
+        sub = parts[2:]
+        qid = urllib.parse.quote(c["id"])
+        if sub == ["state"] and method == "GET":
+            v = self.conn_view(c, self.live_sessions(), False)
+            return 200, {k: v[k] for k in ("name", "state", "phone", "qr_available", "status_type", "status_subtype")}
+        if sub == ["qr.png"] and method == "GET":
+            status, data = self.manager("GET", "/sessions/%s/qr.png" % qid, raw=True)
+            if status != 200:
+                raise ApiError(404, "no QR code right now")
+            return 200, ("image/png", data)
+        if sub == ["qr"] and method == "POST":
+            v = self.conn_view(c, self.live_sessions(), False)
+            if v["state"] not in ("qr_timeout", "pair_error", "logged_out"):
+                raise ApiError(409, "a new QR code is not needed now")
+            self.manager("POST", "/sessions/%s/pair" % qid)
+            return 200, {"ok": True}
+        if sub == ["passkey-confirm"] and method == "POST":
+            status, res = self.manager("POST", "/sessions/%s/passkey-confirm" % qid)
+            if status != 200:
+                raise ApiError(400, res.get("message", "could not confirm"))
+            return 200, {"ok": True}
+        raise ApiError(404, "not found")
+
     # routes
     def handle(self, method, path, query, body, key):
         parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")]
@@ -456,33 +737,37 @@ class App:
                 state = self.db.get_state(con, "bridge_state")
             finally:
                 con.close()
-            return 200, {"bridge_state": state, "bridge": {k: v["value"] for k, v in self.store.bridge_status().items()},
+            main = self.conns.get(None)
+            live = self.live_sessions()
+            return 200, {"bridge_state": state,
+                         "bridge": {k: v["value"] for k, v in self.conns.store(main).bridge_status().items()},
+                         "connections": {c["id"]: self.conn_view(c, live, False)["state"] for c in self.conns.all()},
+                         "numbers_manager": "ok" if live is not None else "unreachable",
                          "queue": counts}
 
-        if p == ["connections"] and method == "GET":
-            self.need(key, "read")
-            st = self.store.bridge_status()
-            return 200, [{"connection_id": self.cfg["connection_id"], "type": "whatsapp_web",
-                          "state": (st.get("state") or {}).get("value", "unknown"),
-                          "heartbeat": (st.get("heartbeat") or {}).get("value"),
-                          "send_enabled": bool(self.cfg["allow_send"])}]
+        if p and p[0] == "connections":
+            return self.connections(method, p[1:], body, key)
 
         if p == ["chats"] and method == "GET":
             self.need(key, "read")
+            store = self.conns.store(self.conn_or_404(q("connection_id")))
             limit = min(int(q("limit", 50)), 200)
-            return 200, self.store.list_chats(q("query"), limit, int(q("offset", 0)))
+            return 200, store.list_chats(q("query"), limit, int(q("offset", 0)))
 
         if len(p) == 3 and p[0] == "chats" and p[2] == "messages" and method == "GET":
             self.need(key, "read")
+            c = self.conn_or_404(q("connection_id"))
+            store = self.conns.store(c)
             limit = min(int(q("limit", 50)), 200)
             before = q("before")
             before_ms = parse_ts(before) if before and not before.isdigit() else (int(before) if before else None)
-            rows = self.store.chat_messages(p[1], limit, before_ms)
-            return 200, [self.store.message_obj(r, media_url_fn=self.dispatcher.media_url) for r in rows]
+            rows = store.chat_messages(p[1], limit, before_ms)
+            return 200, [store.message_obj(r, media_url_fn=self.dispatcher.media_url_fn(c["id"])) for r in rows]
 
         if p == ["contacts"] and method == "GET":
             self.need(key, "read")
-            return 200, self.store.contacts(q("query"), min(int(q("limit", 50)), 200))
+            store = self.conns.store(self.conn_or_404(q("connection_id")))
+            return 200, store.contacts(q("query"), min(int(q("limit", 50)), 200))
 
         if p == ["messages"] and method == "POST":
             self.need(key, "send")
@@ -509,10 +794,24 @@ class App:
             if len(self.send_times) >= self.cfg["send_per_minute"]:
                 raise ApiError(429, "send limit reached (%d per minute)" % self.cfg["send_per_minute"])
             self.send_times.append(t)
-        status, res = self.bridge("/api/send", {"recipient": target, "message": text})
+        c = self.conn_or_404((body or {}).get("connection_id"))
+        if c["kind"] == "main":
+            status, res = self.bridge("/api/send", {"recipient": target, "message": text})
+        else:
+            status, res = self.manager("POST", "/sessions/%s/send" % urllib.parse.quote(c["id"]),
+                                       {"recipient": target, "message": text})
         if status != 200 or not res.get("success"):
             raise ApiError(502, "bridge could not send: %s" % res.get("message", status))
         return 200, {"sent": True, "detail": res.get("message")}
+
+    def check_filter(self, flt):
+        if flt is None:
+            return
+        if not isinstance(flt, dict):
+            raise ApiError(400, "filter must be an object")
+        ids = flt.get("connection_ids")
+        if ids is not None and (not isinstance(ids, list) or not all(isinstance(x, str) for x in ids)):
+            raise ApiError(400, "filter.connection_ids must be a list of connection ids")
 
     def webhooks(self, method, p, body, key):
         con = self.db.connect()
@@ -532,6 +831,7 @@ class App:
                 bad = [e for e in events if e not in EVENT_TYPES]
                 if bad:
                     raise ApiError(400, "unknown events: %s" % ", ".join(bad))
+                self.check_filter(b.get("filter"))
                 secret = secrets.token_hex(24)
                 cur = con.execute("INSERT INTO webhooks (name, url, secret, events, filter, owner, created_at) "
                                   "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -557,6 +857,7 @@ class App:
                     if "active" in b:
                         con.execute("UPDATE webhooks SET active=? WHERE id=?", (1 if b["active"] else 0, wid))
                     if "filter" in b:
+                        self.check_filter(b["filter"])
                         con.execute("UPDATE webhooks SET filter=? WHERE id=?", (json.dumps(b["filter"] or {}), wid))
                     if "events" in b:
                         if any(e not in EVENT_TYPES for e in b["events"]):
@@ -595,11 +896,17 @@ class App:
         except ValueError:
             exp = 0
         sig = (query.get("sig") or [""])[0]
-        if exp < time.time() or not hmac.compare_digest(sig, self.keys.sign_media(chat_id, message_id, exp)):
+        conn = (query.get("c") or [None])[0]
+        if exp < time.time() or not hmac.compare_digest(sig, self.keys.sign_media(chat_id, message_id, exp, conn)):
             raise ApiError(403, "link expired or invalid")
-        status, res = self.bridge("/api/download", {"message_id": message_id, "chat_jid": chat_id})
+        c = self.conn_or_404(conn)
+        payload = {"message_id": message_id, "chat_jid": chat_id}
+        if c["kind"] == "main":
+            status, res = self.bridge("/api/download", payload)
+        else:
+            status, res = self.manager("POST", "/sessions/%s/download" % urllib.parse.quote(c["id"]), payload)
         file_path = res.get("path") if status == 200 else None
-        store_root = os.path.realpath(self.cfg["store_dir"])
+        store_root = os.path.realpath(c["store_dir"])
         if not file_path or not os.path.realpath(file_path).startswith(store_root + os.sep):
             raise ApiError(404, "media not available")
         return file_path
@@ -620,10 +927,32 @@ def make_handler(app):
             self.end_headers()
             self.wfile.write(body)
 
+        def _raw(self, status, content_type, body, extra=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
         def _do(self, method):
             u = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(u.query)
             try:
+                if method == "GET" and u.path in ("/panel", "/panel/"):
+                    self._raw(200, "text/html; charset=utf-8", PANEL_HTML.encode("utf-8"), PAGE_HEADERS)
+                    return
+                if u.path.startswith("/connect/"):
+                    if method == "GET" and u.path.count("/") == 2:
+                        self._raw(200, "text/html; charset=utf-8", CONNECT_HTML.encode("utf-8"), PAGE_HEADERS)
+                        return
+                    status, obj = app.connect_page_api(method, u.path, query)
+                    if isinstance(obj, tuple):
+                        self._raw(status, obj[0], obj[1], {"Cache-Control": "no-store"})
+                    else:
+                        self._send(status, obj)
+                    return
                 if method == "GET" and u.path.startswith("/v1/media/"):
                     file_path = app.media(u.path, query)
                     import mimetypes
@@ -651,7 +980,10 @@ def make_handler(app):
                         raise ApiError(400, "body must be JSON")
                 key = app.keys.check(self.headers.get("X-Api-Key"))
                 status, obj = app.handle(method, u.path, query, body, key)
-                self._send(status, obj)
+                if isinstance(obj, tuple):  # (content type, bytes), e.g. a QR picture
+                    self._raw(status, obj[0], obj[1], {"Cache-Control": "no-store"})
+                else:
+                    self._send(status, obj)
             except ApiError as e:
                 self._send(e.status, {"type": "error", "error": {"message": e.message}})
             except Exception as e:
@@ -694,10 +1026,10 @@ def main():
             print("%-20s %-30s %s" % (k["name"], ",".join(k["scopes"]), k.get("created_at", "")))
         return
     db = DB(cfg["db_file"])
-    store = Store(cfg["store_dir"])
-    dispatcher = Dispatcher(cfg, db, store, keys)
+    conns = Connections(cfg)
+    dispatcher = Dispatcher(cfg, db, conns, keys)
     threading.Thread(target=dispatcher.run, daemon=True).start()
-    app = App(cfg, db, store, keys, dispatcher)
+    app = App(cfg, db, conns, keys, dispatcher)
     server = ThreadingHTTPServer((cfg["listen_host"], cfg["listen_port"]), make_handler(app))
     log("gateway listening on %s:%d, send %s" % (cfg["listen_host"], cfg["listen_port"],
                                                    "ON" if cfg["allow_send"] else "off"))

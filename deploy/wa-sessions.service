@@ -1,0 +1,15 @@
+[Unit]
+Description=WhatsApp extra numbers (sessions manager, QR pairing)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/whatsapp-mcp-app/whatsapp-bridge
+ExecStart=/home/ubuntu/whatsapp-mcp-app/whatsapp-bridge/wa-sessions --sessions /home/ubuntu/whatsapp-mcp-app/whatsapp-bridge/sessions --port 8081
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

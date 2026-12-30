@@ -52,6 +52,42 @@ The secret is returned once when the webhook is created.
 
 Media links (`url`) are signed and expire after 7 days; they need no API key.
 
+## Several numbers
+
+`wa-main` is the main number: the old single bridge, untouched. Extra numbers
+run in the sessions manager, the same Go program started with
+`--sessions DIR --port 8081` (service `wa-sessions`). Each extra number has its
+own folder `DIR/<id>/` (login in `whatsapp.db`, messages in `messages.db`), so
+numbers never mix. The gateway reads `DIR/sessions.json` to know them.
+
+Adding a number (like Radist's "Добавить номер"):
+
+1. Open `https://<gateway>/panel`, enter a key with the `admin` scope
+   (kept only in that browser tab), type a name, press "+ Нөмір қосу".
+2. Scan the QR code on the page with the phone: WhatsApp → Настройки →
+   Связанные устройства → Привязка устройства. The code renews by itself.
+3. Or press "QR сілтемесін көшіру" and send the link to the number's owner:
+   `/connect/<id>?t=<secret>` shows only that number's QR and status, without
+   the panel. Anyone with the link can link a phone to that slot, so share it
+   only with the owner.
+
+States: `needs_qr`, `qr_timeout` (nobody scanned; press "Жаңа QR"),
+`passkey_confirm` (press "Кіруді растау"), `paired`, `connected`,
+`disconnected` (reconnects by itself), `logged_out` (removed on the phone; new
+QR), `temporary_ban`, `stream_replaced`, `connect_failure`, `bridge_down`.
+`connection.status` webhooks and `/v1/connections` also give Radist-style
+`status_type` (good/bad) and `status_subtype` (`normal`,
+`whatsapp_qr_not_scanned`, `generic_authorization_error`,
+`generic_connection_error`).
+
+Removing a number logs the linked device out of WhatsApp and renames its
+folder to `<id>.deleted-<time>`, so its chats can still be restored by hand.
+
+Private numbers: numbers in `private_connections` (by default `wa-main`, the
+owner's personal number) reach a webhook only if the webhook lists them in
+`filter.connection_ids`. A webhook without `connection_ids` gets every other
+number. So a CRM webhook never receives personal chats by accident.
+
 ## REST API
 
 Header `X-Api-Key`. Keys are scoped: `read`, `webhooks`, `send`, `admin`.
@@ -59,17 +95,26 @@ Header `X-Api-Key`. Keys are scoped: `read`, `webhooks`, `send`, `admin`.
 | Method | Path | Scope |
 |---|---|---|
 | GET | /v1/health | read |
-| GET | /v1/connections | read |
-| GET | /v1/chats?query=&limit=&offset= | read |
-| GET | /v1/chats/{chat_id}/messages?limit=&before= | read |
-| GET | /v1/contacts?query= | read |
-| POST | /v1/messages `{"chat_id" or "phone", "text"}` | send (and `allow_send: true`) |
+| GET | /v1/connections (admin keys also get `connect_url`) | read |
+| POST | /v1/connections `{"name"}`: add a number, starts QR pairing | admin |
+| GET | /v1/connections/{id} | read |
+| GET | /v1/connections/{id}/qr.png | admin |
+| POST | /v1/connections/{id}/qr: new QR, or reconnect a logged-in number | admin |
+| POST | /v1/connections/{id}/passkey-confirm | admin |
+| DELETE | /v1/connections/{id} `{"confirm": true}` | admin |
+| GET | /v1/chats?connection_id=&query=&limit=&offset= | read |
+| GET | /v1/chats/{chat_id}/messages?connection_id=&limit=&before= | read |
+| GET | /v1/contacts?connection_id=&query= | read |
+| POST | /v1/messages `{"connection_id", "chat_id" or "phone", "text"}` | send (and `allow_send: true`) |
 | GET, POST | /v1/webhooks `{"name", "url", "events", "filter"}` | webhooks |
 | GET, PATCH, DELETE | /v1/webhooks/{id} | webhooks |
 | POST | /v1/webhooks/{id}/test, /replay | webhooks |
 | GET | /v1/webhooks/{id}/deliveries | webhooks |
 
-Webhook filter: `{"chat_ids": [...]}` (only these), `{"exclude_chat_ids": [...]}`,
+`connection_id` defaults to `wa-main`.
+
+Webhook filter: `{"connection_ids": [...]}` (only these numbers),
+`{"chat_ids": [...]}` (only these chats), `{"exclude_chat_ids": [...]}`,
 `{"groups": false}` or `{"direct": false}`.
 
 Sending is off by default. This number is connected through WhatsApp Web

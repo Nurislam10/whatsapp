@@ -24,3 +24,7 @@ whatsapp-gateway/gateway.db*
 # alerts
 whatsapp-alerts/alerts.json
 whatsapp-alerts/alerts.db*
+
+# extra numbers (sessions manager)
+whatsapp-bridge/wa-sessions
+whatsapp-bridge/sessions/
