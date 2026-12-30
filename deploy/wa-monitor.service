@@ -1,0 +1,15 @@
+[Unit]
+Description=WhatsApp server monitor (Telegram alerts)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/whatsapp-mcp-app/whatsapp-monitor
+ExecStart=/usr/bin/python3 -I /home/ubuntu/whatsapp-mcp-app/whatsapp-monitor/monitor.py --config /home/ubuntu/whatsapp-mcp-app/whatsapp-monitor/monitor.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

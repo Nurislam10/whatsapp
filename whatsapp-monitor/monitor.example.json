@@ -1,0 +1,10 @@
+{
+  "public_url": "https://wa.314online.kz/healthz",
+  "public_base_url": "https://wa.314online.kz",
+  "services": ["wa-bridge", "wa-gateway", "wa-sessions", "wa-mcp", "caddy"],
+  "critical_services": ["wa-bridge", "wa-gateway", "caddy"],
+  "quiet_start_hour": 0,
+  "quiet_end_hour": 8,
+  "critical_in_quiet_hours": true,
+  "remind_hours": 3
+}

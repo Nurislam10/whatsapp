@@ -940,6 +940,10 @@ def make_handler(app):
             u = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(u.query)
             try:
+                if method == "GET" and u.path == "/healthz":
+                    # No key needed: tells an outside monitor only that the gateway answers.
+                    self._send(200, {"ok": True})
+                    return
                 if method == "GET" and u.path in ("/panel", "/panel/"):
                     self._raw(200, "text/html; charset=utf-8", PANEL_HTML.encode("utf-8"), PAGE_HEADERS)
                     return

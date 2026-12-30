@@ -28,3 +28,8 @@ whatsapp-alerts/alerts.db*
 # extra numbers (sessions manager)
 whatsapp-bridge/wa-sessions
 whatsapp-bridge/sessions/
+
+# monitor runtime files
+whatsapp-monitor/monitor.json
+whatsapp-monitor/state.json
+whatsapp-monitor/state.json.tmp
