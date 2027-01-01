@@ -164,14 +164,21 @@ def get_message_context(
 @mcp.tool(structured_output=False)
 def send_message(
     recipient: str,
-    message: str
+    message: str,
+    reply_to: str = "",
+    reply_to_sender: str = ""
 ) -> Dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
+    To answer a specific message with a quote (WhatsApp "Reply"), pass its ID as reply_to.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         message: The message text to send
+        reply_to: Optional ID of a message in the same chat (the "id" from list_messages) to quote.
+                 The message is then sent as a reply to it.
+        reply_to_sender: Optional full JID of the quoted message's author; normally leave empty,
+                 the bridge finds it.
     
     Returns:
         A dictionary containing success status and a status message
@@ -184,7 +191,7 @@ def send_message(
         }
     
     # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(recipient, message)
+    success, status_message = whatsapp_send_message(recipient, message, reply_to, reply_to_sender)
     return {
         "success": success,
         "message": status_message

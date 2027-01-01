@@ -298,10 +298,98 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Optional: ID of a message in the same chat to answer with a quote
+	// (WhatsApp "Reply"). The bridge looks it up in messages.db.
+	ReplyTo string `json:"reply_to,omitempty"`
+	// Optional: full JID of the quoted message's author, to override the
+	// lookup (e.g. "7701234567@s.whatsapp.net" or "123...@lid").
+	ReplyToSender string `json:"reply_to_sender,omitempty"`
+}
+
+// quoteInfo is what WhatsApp needs to show a message as a quoted reply.
+type quoteInfo struct {
+	StanzaID    string
+	Participant string
+	Quoted      *waProto.Message
+}
+
+// buildQuote finds the message to reply to in messages.db and returns the
+// context WhatsApp needs to render it as a quoted reply.
+func buildQuote(client *whatsmeow.Client, messageStore *MessageStore, chatJID types.JID, replyTo, senderOverride string) (*quoteInfo, error) {
+	if messageStore == nil {
+		return nil, fmt.Errorf("replying with a quote is not available here")
+	}
+	var sender, content, mediaType, filename sql.NullString
+	var isFromMe sql.NullBool
+	err := messageStore.db.QueryRow(
+		"SELECT sender, content, is_from_me, media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
+		replyTo, chatJID.String(),
+	).Scan(&sender, &content, &isFromMe, &mediaType, &filename)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("message %s not found in chat %s", replyTo, chatJID.String())
+	} else if err != nil {
+		return nil, fmt.Errorf("could not look up message %s: %v", replyTo, err)
+	}
+
+	participant := strings.TrimSpace(senderOverride)
+	if participant == "" {
+		participant = resolveParticipant(client, sender.String, isFromMe.Bool)
+	}
+
+	text := content.String
+	if text == "" && mediaType.String != "" {
+		text = "[" + mediaType.String + "]"
+		if filename.String != "" {
+			text += " " + filename.String
+		}
+	}
+	return &quoteInfo{
+		StanzaID:    replyTo,
+		Participant: participant,
+		Quoted:      &waProto.Message{Conversation: proto.String(text)},
+	}, nil
+}
+
+// resolveParticipant turns the stored sender (user part only) into a full JID.
+func resolveParticipant(client *whatsmeow.Client, sender string, isFromMe bool) string {
+	if strings.Contains(sender, "@") {
+		return sender
+	}
+	if isFromMe || sender == "" {
+		if client.Store.LID.User != "" && sender == client.Store.LID.User {
+			return client.Store.LID.ToNonAD().String()
+		}
+		if client.Store.ID != nil {
+			return client.Store.ID.ToNonAD().String()
+		}
+	}
+	// A sender whose LID -> phone mapping is known is a LID.
+	lid := types.JID{User: sender, Server: types.HiddenUserServer}
+	if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid); err == nil && !pn.IsEmpty() {
+		return lid.String()
+	}
+	return types.JID{User: sender, Server: types.DefaultUserServer}.String()
+}
+
+func contextFor(q *quoteInfo) *waProto.ContextInfo {
+	if q == nil {
+		return nil
+	}
+	return &waProto.ContextInfo{
+		StanzaID:      proto.String(q.StanzaID),
+		Participant:   proto.String(q.Participant),
+		QuotedMessage: q.Quoted,
+	}
 }
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+	return sendWhatsAppReply(client, nil, recipient, message, mediaPath, "", "")
+}
+
+// sendWhatsAppReply sends a message; with replyTo set it is sent as a quoted
+// reply to that message.
+func sendWhatsAppReply(client *whatsmeow.Client, messageStore *MessageStore, recipient, message, mediaPath, replyTo, replyToSender string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -326,6 +414,15 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			Server: "s.whatsapp.net", // For personal chats
 		}
 	}
+
+	var quote *quoteInfo
+	if replyTo != "" {
+		quote, err = buildQuote(client, messageStore, recipientJID, replyTo, replyToSender)
+		if err != nil {
+			return false, fmt.Sprintf("Error preparing reply: %v", err)
+		}
+	}
+	ctxInfo := contextFor(quote)
 
 	msg := &waProto.Message{}
 
@@ -400,6 +497,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   ctxInfo,
 			}
 		case whatsmeow.MediaAudio:
 			// Handle ogg audio files
@@ -430,6 +528,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				Seconds:       proto.Uint32(seconds),
 				PTT:           proto.Bool(true),
 				Waveform:      waveform,
+				ContextInfo:   ctxInfo,
 			}
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
@@ -441,6 +540,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   ctxInfo,
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
@@ -453,7 +553,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   ctxInfo,
 			}
+		}
+	} else if ctxInfo != nil {
+		// A quoted reply must be an extended text message.
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+			Text:        proto.String(message),
+			ContextInfo: ctxInfo,
 		}
 	} else {
 		msg.Conversation = proto.String(message)
@@ -831,10 +938,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Println("Received request to send message", req.Message, req.MediaPath, req.ReplyTo)
 
-		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		// Send the message (as a quoted reply when reply_to is set)
+		success, message := sendWhatsAppReply(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.ReplyToSender)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")

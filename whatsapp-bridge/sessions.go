@@ -656,6 +656,10 @@ func (m *Manager) routes() http.Handler {
 			apiError(w, 400, "recipient and message are required")
 			return
 		}
+		if req.ReplyTo != "" {
+			apiError(w, 400, "reply_to is not supported for extra numbers yet")
+			return
+		}
 		// Files are not sent through the manager: only text.
 		s.mu.Lock()
 		cli := s.client
